@@ -7,6 +7,8 @@ from .base import Tool
 
 
 class GlobTool(Tool):
+    read_only = True
+    workspace_mutation = False
     name = "glob"
     description = (
         "Find files matching a glob pattern. "

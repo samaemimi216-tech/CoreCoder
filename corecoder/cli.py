@@ -3,6 +3,8 @@
 import argparse
 import os
 import sys
+from pathlib import Path
+from uuid import uuid4
 
 from prompt_toolkit import prompt as pt_prompt
 from prompt_toolkit.history import FileHistory
@@ -15,11 +17,14 @@ from . import __version__
 from .agent import Agent
 from .config import Config
 from .hooks import load_hooks
-from .llm import LLM, LiteLLM
 from .mcp import load_mcp_tools
+from .memory.episodic import EpisodicMemory
+from .memory.project import ProjectMemory, RepoMap
 from .permissions import DEFAULT_STORE, Permission
 from .session import list_sessions, load_session, save_session
-from .tools import ALL_TOOLS
+from .tools import build_tools
+from .trace import Trace
+from .workspace import Workspace
 
 console = Console()
 err_console = Console(stderr=True)
@@ -38,7 +43,14 @@ def _parse_args():
     p.add_argument("--demo", action="store_true", help="Run the offline scripted demo (no API key needed)")
     p.add_argument("-r", "--resume", metavar="ID", help="Resume a saved session")
     p.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
-    return p.parse_args()
+    p.add_argument("--code-search", action="store_true", help="Enable the local AST and hybrid index")
+    p.add_argument("--sandbox", metavar="IMAGE", help="Run file and shell tools in a local Docker image")
+    p.add_argument("--sandbox-dir", type=Path, help="Create or reopen a persistent sandbox directory")
+    p.add_argument("--trace", type=Path, help="Append structured JSONL metrics")
+    args = p.parse_args()
+    if args.sandbox_dir is not None and not args.sandbox:
+        p.error("--sandbox-dir requires --sandbox")
+    return args
 
 
 def main():
@@ -74,14 +86,6 @@ def main():
         )
         sys.exit(1)
 
-    llm_cls = LiteLLM if config.provider == "litellm" else LLM
-    llm = llm_cls(
-        model=config.model,
-        api_key=config.api_key,
-        base_url=config.base_url,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-    )
     # consent layer: ask in the REPL, refuse in one-shot mode, --yes skips it
     if args.yes:
         permission = Permission(allow_all=True)
@@ -89,28 +93,70 @@ def main():
         permission = Permission()
     else:
         permission = Permission(ask=_ask_permission, persist_path=DEFAULT_STORE)
-    agent = Agent(
-        llm=llm,
-        tools=[*ALL_TOOLS, *load_mcp_tools()],
-        max_context_tokens=config.max_context_tokens,
-        permission=permission,
-        hooks=load_hooks(),
-    )
+    source = Path.cwd().resolve()
+    memory = EpisodicMemory(session_id=args.resume)
+    state = memory.load() if args.resume else None
+    legacy = None
+    if args.resume and state is None:
+        legacy = load_session(args.resume)
+        if legacy is None:
+            raise SystemExit(f"Session {args.resume!r} not found")
+    if state is not None and state["source"] != str(source):
+        raise SystemExit(f"Resume the session from {state['source']}")
+    image = (state["sandbox_image"] if state is not None else None) or args.sandbox
+    saved_directory = Path(state["sandbox_dir"]) if state is not None and state["sandbox_dir"] else None
+    if state is not None and args.sandbox and args.sandbox != state["sandbox_image"]:
+        raise SystemExit("Resume the session with its saved sandbox image")
+    if saved_directory is not None and args.sandbox_dir is not None and args.sandbox_dir.resolve() != saved_directory:
+        raise SystemExit(f"Resume the session with its saved sandbox directory: {saved_directory}")
+    model = state["model"] if state is not None else (legacy[1] if legacy else config.model)
+    config.model = args.model or model
+    sandbox = None
+    if image:
+        from .sandbox import Sandbox
 
-    # resume saved session
-    if args.resume:
-        loaded = load_session(args.resume)
-        if loaded:
-            agent.messages, loaded_model = loaded
-            # restore the model from the saved session unless overridden by CLI
-            if not args.model:
-                agent.llm.model = loaded_model
-                config.model = loaded_model
-            console.print(f"[green]Resumed session: {args.resume} (model: {agent.llm.model})[/green]")
+        directory = saved_directory or args.sandbox_dir or Path.home() / ".corecoder" / "workspaces" / uuid4().hex
+        if saved_directory is not None and not (saved_directory / "git").is_dir():
+            raise SystemExit(f"Saved sandbox workspace is missing: {saved_directory}")
+        sandbox = Sandbox(source, directory, image)
+        err_console.print(f"Sandbox workspace: {sandbox.root}", markup=False)
+    try:
+        root = sandbox.root if sandbox is not None else source
+        tools = build_tools(root, search=args.code_search or (state is not None and state["code_search"]), sandbox=sandbox)
+        search = next((tool for tool in tools if tool.name == "code_search"), None)
+        workspace_map = search.repo_map if search is not None else RepoMap(root)
+        repo_map = RepoMap(source) if sandbox is not None else workspace_map
+        if search is not None:
+            repo_map.refresh()
+        project = ProjectMemory(source, repo_map, workspace_map if sandbox is not None else None,
+                                index_changes=search is not None)
+        agent = Agent(
+            llm=config.make_llm(), tools=[*tools, *load_mcp_tools()], max_context_tokens=config.max_context_tokens,
+            permission=permission, hooks=load_hooks(), trace=Trace(args.trace) if args.trace else None,
+            sandbox=sandbox, memory=memory, project=project,
+            workspace=Workspace(root, sandbox, memory.id), source=source,
+        )
+        if state is not None:
+            if args.model:
+                state["model"] = args.model
+            agent.restore(state)
+        elif legacy is not None:
+            agent.messages = legacy[0]
+            initial = next((message for message in agent.messages if message["role"] == "user"), None)
+            if initial is not None:
+                agent.goal = initial["content"]
+                initial["pinned"] = True
+            agent._record("import_legacy", legacy[0])
         else:
-            console.print(f"[red]Session '{args.resume}' not found.[/red]")
-            sys.exit(1)
+            agent._record("start")
+        err_console.print(f"Session: {memory.id}", markup=False)
+        _start_session(agent, config, args)
+    finally:
+        if sandbox is not None:
+            sandbox.close()
 
+
+def _start_session(agent, config, args):
     # one-shot mode
     if args.prompt:
         _run_once(agent, args.prompt)
@@ -152,7 +198,10 @@ def _run_once(agent: Agent, prompt: str):
         err_console.print(f"[dim]{tok}[/dim]", end="")
 
     try:
-        agent.chat(prompt, on_token=on_token, on_tool=on_tool, on_reasoning=on_reasoning)
+        response = agent.chat(prompt, on_token=on_token, on_tool=on_tool, on_reasoning=on_reasoning)
+        if agent.workspace is not None and agent.workspace.unverified:
+            err_console.print(response, markup=False)
+            raise SystemExit(2)
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted.[/yellow]")
         sys.exit(130)
@@ -222,6 +271,7 @@ def _repl(agent: Agent, config: Config):
             continue
         if user_input == "/plan":
             agent.plan_mode = not agent.plan_mode
+            agent._record("plan")
             if agent.plan_mode:
                 console.print(
                     "[yellow]Plan mode on.[/yellow] The agent can look but not touch: it will "
@@ -249,6 +299,7 @@ def _repl(agent: Agent, config: Config):
             if new_model:
                 agent.llm.model = new_model
                 config.model = new_model
+                agent._record("model")
                 console.print(f"Switched to [cyan]{new_model}[/cyan]")
             else:
                 console.print(f"Current model: [cyan]{config.model}[/cyan]")
@@ -256,7 +307,7 @@ def _repl(agent: Agent, config: Config):
         if user_input == "/compact":
             from .context import estimate_tokens
             before = estimate_tokens(agent.messages)
-            compressed = agent.context.maybe_compress(agent.messages, agent.llm)
+            compressed = agent.compact()
             after = estimate_tokens(agent.messages)
             if compressed:
                 console.print(f"[green]Compressed: {before} → {after} tokens ({len(agent.messages)} messages)[/green]")
@@ -264,20 +315,28 @@ def _repl(agent: Agent, config: Config):
                 console.print(f"[dim]Nothing to compress ({before} tokens, {len(agent.messages)} messages)[/dim]")
             continue
         if user_input == "/save":
-            sid = save_session(agent.messages, config.model)
+            if agent.memory is not None:
+                agent._record("save")
+                sid = agent.memory.id
+            else:
+                sid = save_session(agent.messages, config.model)
             console.print(f"[green]Session saved: {sid}[/green]")
             console.print(f"Resume with: corecoder -r {sid}")
             continue
         if user_input == "/diff":
             from .tools.edit import _changed_files
-            if not _changed_files:
+            changed = agent.sandbox.changed_files() if agent.sandbox else sorted(_changed_files)
+            if not changed:
                 console.print("[dim]No files modified this session.[/dim]")
             else:
-                console.print(f"[bold]Files modified this session ({len(_changed_files)}):[/bold]")
-                for f in sorted(_changed_files):
+                console.print(f"[bold]Files modified this session ({len(changed)}):[/bold]")
+                for f in changed:
                     console.print(f"  [cyan]{f}[/cyan]")
             continue
         if user_input == "/undo":
+            if agent.sandbox is not None:
+                console.print(agent.sandbox.rollback())
+                continue
             from .checkpoints import pending, undo
             console.print(undo())
             left = pending()
@@ -286,6 +345,10 @@ def _repl(agent: Agent, config: Config):
             continue
         if user_input == "/sessions":
             sessions = list_sessions()
+            if agent.memory is not None:
+                active = agent.memory.list_sessions()
+                ids = {session["id"] for session in active}
+                sessions = active + [session for session in sessions if session["id"] not in ids]
             if not sessions:
                 console.print("[dim]No saved sessions.[/dim]")
             else:
@@ -293,7 +356,11 @@ def _repl(agent: Agent, config: Config):
                     console.print(f"  [cyan]{s['id']}[/cyan] ({s['model']}, {s['saved_at']}) {s['preview']}")
             continue
         if user_input == "/mcp" or user_input.startswith("/mcp "):
-            _mcp(user_input[4:].strip())
+            if _mcp(user_input[4:].strip()):
+                from .mcp import _live_clients
+
+                native = [tool for tool in agent.tools if not tool.name.startswith("mcp__")]
+                agent.set_tools(native + [tool for client in _live_clients for tool in client.tools])
             continue
 
         # an unknown /command shouldn't be sent to the model as a prompt
@@ -321,8 +388,8 @@ def _repl(agent: Agent, config: Config):
             response = agent.chat(user_input, on_token=on_token, on_tool=on_tool,
                                   on_reasoning=on_reasoning)
             if streamed:
-                print()  # newline after streamed tokens
-            else:
+                print()
+            if not streamed or (agent.workspace is not None and agent.workspace.unverified):
                 # response wasn't streamed (came after tool calls)
                 console.print(Markdown(response))
         except KeyboardInterrupt:
@@ -359,6 +426,7 @@ def _mcp(arg: str):
             console.print(f"[red]Reconnect failed:[/red] {e}")
         else:
             console.print(f"[green]Reconnected:[/green] [cyan]{client.name}[/cyan], {len(client.tools)} tools")
+            return True
         return
     console.print("[yellow]Usage: /mcp [reconnect <name>][/yellow]")
 

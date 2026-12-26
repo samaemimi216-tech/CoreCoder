@@ -1,6 +1,6 @@
 # 把它跑成一个真正的命令行工具
 
-前五篇拆的是 agent 的内脏：循环、工具、模型接口、上下文压缩、并发与子 agent。这些零件再漂亮，你也没法直接用，因为还缺一层皮，一个让人能坐下来跟它对话、能存盘、能续聊、能查状态的命令行界面。这一篇讲这层皮，对应 `cli.py`（393 行）和 `session.py`（97 行）。
+前五篇拆的是 agent 的内脏：循环、工具、模型接口、上下文压缩、并发与子 agent。这些零件再漂亮，你也没法直接用，因为还缺一层皮，一个让人能坐下来跟它对话、能存盘、能续聊、能查状态的命令行界面。这一篇讲这层皮，对应 `cli.py`（461 行）和 `session.py`（97 行）。
 
 它不光是「锦上添花的 UI」。这层皮里藏着一个很值得讲的安全细节，我们留到后面压轴。
 
@@ -8,22 +8,40 @@
 
 `cli.py` 的主体是 `_repl`，一个 `while True`。注意它和第一篇那个 agent 主循环是两层不同的循环：这里这层是「读用户输入、交给 agent、打印回复、再读下一句」，是人机交互的循环；agent 内部那层是「问模型、跑工具」，是任务执行的循环。一次人类输入，往往触发 agent 内部转好几圈。
 
+主要分为两个循环，内层循环和外层循环，外层循环负责和人聊天（一直等待用户输入），内层循环负责让 AI 完成任务
+
 输入这块用了 `prompt_toolkit`，带历史记录，还自定义了一个挺贴心的键位：
 
 ```python
-@kb.add("enter")
-def _submit(event):
+@kb.add("enter")#声明用户按下 Enter 时，请执行下面的 _submit() 函数。
+def _submit(event):#负责输入缓冲区的验证与接受处理，实际调用agent.chat() 的通常是外层 _repl() 代码，而不是 _submit() 自己
     event.current_buffer.validate_and_handle()
+'''比如修改登录功能，这部分就可以拆解流程
+① 用户按 Enter
+       ↓
+② 触发 _submit(event)
+       ↓
+③ 获取当前输入缓冲区
+       ↓
+④ 调用 validate_and_handle()
+       ↓
+⑤ 验证输入并提交
+       ↓
+⑥ CLI 得到用户输入
+       ↓
+⑦ 调用 agent.chat()
+'''
 
-@kb.add("escape", "enter")
+@kb.add("escape", "enter")#用户按 Esc，然后按 Enter，就向当前输入框插入一个换行符，而不是提交
 def _newline(event):
     event.current_buffer.insert_text("\n")
+    #current_buffer：当前输入框中的文字，insert_text()：向输入框插入文本，"\n"：换行符。
 ```
 
 回车直接提交，Esc 加回车才是换行。这样你贴一段多行代码进去，不会刚贴到第二行就被提前提交了。一个小细节，但用过就回不去。
 
 拿到用户输入后，真正调 agent 的是这几行，它把第一篇和第三篇的两个回调在这里落了地：
-
+**Agent 负责干活，CLI 负责展示。Agent 干到某一步，就喊 CLI 一声**
 ```python
 def on_token(tok):
     streamed.append(tok)
@@ -32,7 +50,7 @@ def on_token(tok):
 def on_tool(name, kwargs):
     console.print(f"\n[dim]> {name}({_brief(kwargs)})[/dim]")
 
-response = agent.chat(user_input, on_token=on_token, on_tool=on_tool)
+response = agent.chat(user_input, on_token=on_token, on_tool=on_tool)#这里的on_token式传递给agent不是调用，生成文字ontoken，调用工具ontool
 ```
 
 `on_token` 让模型的文字一个个实时冒出来，就是第三篇流式那一层在界面上的样子。`on_tool` 在每次调工具前打一行灰字，告诉你「它正要去读哪个文件、跑哪条命令」。这两个回调是 agent 内核和界面之间唯一的耦合点，内核不关心你怎么显示，只在该出事件的时候喊一声，界面爱怎么呈现是界面的事。这种「内核出事件、外壳管呈现」的切分很干净，你想把 CoreCoder 嵌进别的程序（比如一个 web 服务），只要换掉这两个回调就行，内核一行不用动。第七篇会用到这个性质。
@@ -59,8 +77,14 @@ REPL 里认一批斜杠命令，它们不发给模型，而是直接操作 agent
 
 ```python
 # an unknown /command shouldn't be sent to the model as a prompt
-if user_input.startswith("/"):
+if user_input.startswith("/"):#startswith 判断斜杠命令
     console.print(f"[yellow]Unknown command: {user_input.split()[0]} (try /help)[/yellow]")
+    “”“
+    分成三个部分 user_input = "/qiut abc"
+    1.user_input.split()->["/qiut", "abc"]
+    2.[0]提取第一个元素->/qiut
+    3.console.print() 用于向终端输出文字->yellow作为黄色标记，显示 Unknown command: /qiut (try /help)，未知指令建议try和help使用一下
+    ”“”
     continue
 ```
 
@@ -68,13 +92,26 @@ if user_input.startswith("/"):
 
 ## 一次性模式：让它能被脚本调用
 
-除了交互式 REPL，CLI 还有个 `-p` 一次性模式，跑一个 prompt 就退出，方便塞进脚本或者管道：
+除了交互式 REPL（可以一直输出while），CLI 还有个 `-p` 一次性模式，跑一个 prompt 就退出，方便塞进脚本或者管道：
+
+这个一次性流程主要的就是
+“”“corecoder -p "帮我检查 login.py"
+启动 CoreCoder
+       ↓
+把 prompt 交给 Agent
+       ↓
+Agent 执行任务
+       ↓
+输出结果
+       ↓
+程序自动退出
+“”“
 
 ```python
 def _run_once(agent, prompt):
     try:
-        agent.chat(prompt, on_token=on_token, on_tool=on_tool)
-    except KeyboardInterrupt:
+        agent.chat(prompt, on_token=on_token, on_tool=on_tool)#这里不打印没有写 sys.exit(0)，为什么仍然是 0？因为 Python 程序正常运行到结束时，默认退出码就是 0。
+    except KeyboardInterrupt:#假设 Agent 正在读取文件，你按下 Ctrl+C，Python 通常会触发 KeyboardInterrupt，打印中断，返回退出码130
         console.print("\n[yellow]Interrupted.[/yellow]")
         sys.exit(130)
     except Exception as e:
@@ -94,15 +131,15 @@ def _run_once(agent, prompt):
 
 CoreCoder 用两道关来防，纵深防御。第一道，把 id 规整成一个安全的纯文件名：
 
-```python
-_SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
+```python 文件名清理器
+_SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")#首先定义不允许出现的字符
 
 def _normalize_session_id(session_id):
     if not session_id:
-        return _new_session_id()
-    name = session_id.strip().replace("\\", "/").split("/")[-1]
-    name = _SAFE_SESSION_RE.sub("-", name).strip(".-_")
-    if len(name) > _MAX_SESSION_ID_LEN:
+        return _new_session_id()#没有输入就自动创建
+    name = session_id.strip().replace("\\", "/").split("/")[-1]#strip() 去掉首尾空格，replace("\\", "/") 将反斜杠变成正斜杠，split("/")[-1] 只取最后一段
+    name = _SAFE_SESSION_RE.sub("-", name).strip(".-_")#替换掉非法字符
+    if len(name) > _MAX_SESSION_ID_LEN:#如果文件名太长就截断
         name = name[:_MAX_SESSION_ID_LEN].strip(".-_")
     return name or _new_session_id()
 ```
@@ -120,7 +157,7 @@ def _session_path(session_id):
     return path
 ```
 
-`resolve()` 会把路径里所有的 `..` 和符号链接都摊平成真实绝对路径，然后一句 `root != path.parent` 卡死：只要最终落点不是直接躺在会话目录里，立刻拒绝。
+`resolve()` 会把路径里所有的 `..` 和符号链接都摊平成真实绝对路径（它主要用于把路径转换成解析后的绝对路径，同时处理 .、.. 和符号链接），然后一句 `root != path.parent` 卡死：只要最终落点不是直接躺在会话目录里，立刻拒绝。
 
 为什么要两道关，第一道不是已经够了吗？因为安全这件事，单点防御是脆弱的。第一道是基于「净化输入」的，万一哪天有人改了那个正则、漏了一种攻击写法，第二道基于「校验输出落点」的关还能兜住，反过来也一样。两道关用的是完全不同的思路（一个管输入、一个管输出），所以它们不会一起失效。这就是纵深防御的精髓：不指望任何单一防线绝对可靠，而是叠几道原理不同的防线，让攻击者得同时骗过所有人。这套防御被一串测试盯死，路径穿越、绝对路径、Windows 反斜杠、超长名字，逐个验证攻击字符串进去都变成了乖乖的文件名。
 

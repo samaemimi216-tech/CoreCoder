@@ -7,10 +7,18 @@
 模型并不总是一次只要一个工具。你让它「看看这三个文件分别写了啥」，它很可能一口气返回三个 `read_file` 调用。这三个读操作彼此独立，串行跑就是干等，明明可以一起来。
 
 CoreCoder 在主循环里就是这么分流的：
+帮我查看 login.py、auth.py 和 config.py 这三个文件
+```python
+resp.tool_calls = [
+    ToolCall(name="read_file", arguments={"path": "login.py"}),
+    ToolCall(name="read_file", arguments={"path": "auth.py"}),
+    ToolCall(name="read_file", arguments={"path": "config.py"})
+]
+```
 
 ```python
 if len(resp.tool_calls) == 1:
-    tc = resp.tool_calls[0]
+    tc = resp.tool_calls[0]#如果resp.tool_calls（模型返回调用列表） = [tc1,tc2,tc3],那么取长度就是3
     # ...直接执行...
 else:
     # parallel execution for multiple tool calls
@@ -24,10 +32,19 @@ def _exec_tools_parallel(self, tool_calls, on_tool=None) -> list[str]:
     for tc in tool_calls:
         if on_tool:
             on_tool(tc.name, tc.arguments)
+#这边的on__call是一个回调函数，def on_tool(name, arguments):print("准备执行工具:", name, arguments)那么on_tool(tc.name, tc.arguments)，目前还只是准备阶段
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(self._exec_tool, tc) for tc in tool_calls]
+    #pool.submit(self._exec_tool, tc)，将exec_tool和参数一起交给线程池执行
+        futures = [pool.submit(self._exec_tool, tc) for tc in tool_calls]#遍历所有的需要执行的工具，这里的future代表后台任务未来执行结果，无内容表示占位，完成后读取内容
         return [f.result() for f in futures]
+    """最后return的通俗化写法
+    results = []
+    for f in futures:
+        result = f.result()
+        results.append(result)
+    return results
+    """
 ```
 
 最多 8 个线程并发，每个跑一个工具，最后按原顺序收齐结果。三个文件读取本来要等三趟 IO，现在大致只等一趟。对一个会频繁同时读多个文件的 agent，这个并行省下的时间相当可观。
@@ -48,23 +65,51 @@ def _exec_tools_parallel(self, tool_calls, on_tool=None) -> list[str]:
 
 并发执行最容易出事的地方，是多个并发任务共享同一份可变状态。一旦不加防护，它们会互相踩。
 
+第一次 bash 调用：
+cd /project/backend
+       ↓
+shell 进程退出
+
+第二次 bash 调用：
+python app.py
+       ↓
+新 shell 不一定知道上次 cd 到哪里
+
 CoreCoder 里 bash 的工作目录跟踪，正是一个绝佳的例子。上一篇之前讲过，bash 需要在多次命令之间记住 `cd` 去了哪，所以它得把当前目录存到某个地方。最直觉的存法，是一个模块级的全局变量：
 
 ```python
 # the naive way to track cwd: a module-level global
 _cwd: str | None = None
+#比如
+_cwd = "/project/backend"
 ```
 
 串行执行时，这毫无问题，一次只有一个 bash 在跑，读写这个全局井然有序。可一旦走到并行分支，模型同时返回了两个 bash 调用，它们会在不同线程里同时读写这同一个 `_cwd`。一个调用刚把它改成目录 A，另一个调用可能正巧读到了这个 A，或者反手把它覆盖成 B。两个本该各自独立的命令，因为共享了一份全局状态，结果纠缠在了一起。这就是典型的竞态：平时跑一万次都对，偏在并发、时序不巧的那一次，给你一个莫名其妙、还很难复现的错。
+"""实际案例
+线程 A：cd /project/frontend
+线程 B：cd /project/backend
+1.具体执行流程：
+# 线程 A
+_cwd = "/project/frontend"
+# 线程 B
+_cwd = "/project/backend"
+2.假设运行顺序
+① 线程 A 把 _cwd 改成 /project/frontend
+② 线程 B 把 _cwd 改成 /project/backend
+③ 线程 A 再次读取 _cwd
+④ 线程 A 读到的是 /project/backend
+竞态的核心：多个线程的执行顺序不确定，而程序结果却依赖这个顺序。
+"""
 
 所以 CoreCoder 没这么存。干净的解法是把这种「每个执行流各自的状态」隔离开，别让它们共享。Python 里现成的工具是 `threading.local()`，它给每个线程一份独立的副本，线程之间互不可见，`bash.py` 里真正用的就是这一版：
 
 ```python
 import threading
-_local = threading.local()
+_local = threading.local()#虽然所有线程访问的都是 _local，但每个线程看到的属性值是自己的，线程 A 修改自己的 cwd，不会覆盖线程 B 的 cwd
 
-# 读：取当前线程自己的 cwd，没有就退回进程 cwd
+# 读：取当前线程自己的 cwd，没有就退回进程 cwd，def taska taskb即可
 cwd = getattr(_local, "cwd", None) or os.getcwd()
+#拆成两部分从 _local 中读取当前线程的 cwd 属性；如果没有，就返回 None后半部分是如果左边的值是假值，就使用 os.getcwd() 获取当前 Python 进程的工作目录。
 # 写：只动当前线程自己的那份
 _local.cwd = running
 ```
@@ -73,7 +118,7 @@ _local.cwd = running
 
 ## 子 agent：给自己开一个分身
 
-`agent` 工具（`corecoder/tools/agent.py`，72 行）解决的是另一个问题。有些子任务很重，比如「把这个陌生代码库摸一遍，告诉我认证是怎么实现的」。这种活如果让主 agent 自己干，它得读一大堆文件、跑一堆搜索，这些中间过程全堆进主对话的窗口，等它摸清楚了，窗口也被探索垃圾塞得差不多了，真正的任务反而没空间了。
+`agent` 工具（`corecoder/tools/agent.py`，79 行）解决的是另一个问题。有些子任务很重，比如「把这个陌生代码库摸一遍，告诉我认证是怎么实现的」。这种活如果让主 agent 自己干，它得读一大堆文件、跑一堆搜索，这些中间过程全堆进主对话的窗口，等它摸清楚了，窗口也被探索垃圾塞得差不多了，真正的任务反而没空间了。
 
 子 agent 的思路是：派一个有独立上下文的分身去干这件重活，它在自己的窗口里折腾，干完只把一个精简结论交回来。主 agent 的窗口始终干净，只多了一句「认证是这么实现的」。
 
@@ -87,15 +132,23 @@ def execute(self, task: str) -> str:
     from ..agent import Agent
 
     parent = self._parent_agent
+
+    """
+    self._parent_agent ─────┐
+                            ↓
+                    主 Agent 对象
+                            ↑
+    parent ─────────────────┘(parent引用同一个主 Agent 对象)
+    """
     sub = Agent(
-        llm=parent.llm,
-        tools=[t for t in parent.tools if t.name != "agent"],  # no recursive agents
-        max_context_tokens=parent.context.max_tokens,
+        llm=parent.llm,#共享主agent的llm，但是对话历史不共享
+        tools=[t for t in parent.tools if t.name != "agent"],  # 继承工具但是需要去掉agent工具
+        max_context_tokens=parent.context.max_tokens,#共享同样的上下文窗口大小
         max_rounds=20,
-    )
+    )#仅仅创建了子agent对象
 
     try:
-        result = sub.chat(task)
+        result = sub.chat(task)#真正让子agent执行任务
         if len(result) > 5000:
             result = result[:4500] + "\n... (sub-agent output truncated)"
         return f"[Sub-agent completed]\n{result}"
@@ -103,14 +156,65 @@ def execute(self, task: str) -> str:
         return f"Sub-agent error: {e}"
 ```
 
+“”“
+task = 分析项目认证逻辑
+
+**子agent运行流程
+
+sub.chat("分析项目的认证逻辑")
+          ↓
+子 Agent 把任务放入自己的 messages
+          ↓
+调用 LLM 分析任务
+          ↓
+LLM 决定读取 auth.py
+          ↓
+调用 read_file 工具
+          ↓
+工具返回 auth.py 内容
+          ↓
+子 Agent 再次调用 LLM
+          ↓
+LLM 决定搜索 JWT
+          ↓
+调用 grep 工具
+          ↓
+工具返回搜索结果
+          ↓
+子 Agent 总结认证逻辑
+          ↓
+return 最终总结
+
+result = "项目使用 JWT 认证。登录逻辑在 login.py。token 校验逻辑在 auth.py。建议检查 token 过期处理。"
+”“”
+
 主 agent 造一个新的 `Agent`，共享同一个 LLM，但有它自己全新的 `messages` 列表，这就是上下文隔离的来源。子 agent 跑完一个完整的循环（它自己的轮次上限压到了 20），返回的结果如果太长还会截到 5000 字符以内，免得它辛辛苦苦省下来的空间又被一个超长结论吐回去抵消掉。
 
 注意那行 `_parent_agent`。它是在主 `Agent` 的构造函数里接上的，就是第一篇提过的那个循环：
 
 ```python
+class Agent:
+    def __init__(self, llm, tools):
+        self.llm = llm
+        self.tools = tools
+
+        for t in self.tools:
+            if isinstance(t, AgentTool):
+                t._parent_agent = self#此时的self是主agent对象 agent=Agent(......)
+```
+
+```python
 for t in self.tools:
-    if isinstance(t, AgentTool):
+    if isinstance(t, AgentTool):#通过isinstance判断对象是不是某个类（或其子类）的实例  isinstance(bash_tool, AgentTool)  # False    isinstance(agent_tool, AgentTool) # True
         t._parent_agent = self
+    #此时t = agent_tool     self = main_agent
+```
+关于` self` 的用法主要是：因为同一个类可以创建很多对象，每个对象都有自己的数据。Python 需要通过 self 知道操作的是哪一个对象——>`self.xxx`:self 代表当前对象，. 表示从这个对象身上找到某个属性或方法
+```python
+# 在 Agent 构造时：告诉工具，你属于谁
+t._parent_agent = self
+# 在工具执行时：通过保存的引用找到主 Agent
+parent = self._parent_agent
 ```
 
 构造 agent 时，把每个 `AgentTool` 的「父指针」指回自己，这样工具被调用时才知道找谁要 LLM、要工具集。

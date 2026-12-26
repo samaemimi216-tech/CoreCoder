@@ -11,11 +11,14 @@ read-only tools only; every mutating call is refused. Once you understand the
 task, present the plan as a numbered list and stop. Do not execute any of it
 until the user approves."""
 
-
-def system_prompt(tools) -> str:
-    cwd = os.getcwd()
-    tool_list = "\n".join(f"- **{t.name}**: {t.description}" for t in tools)
-    uname = platform.uname()
+#generate the system prompt with the list of tools
+def system_prompt(tools, sandbox=None) -> str:
+    cwd = "/workspace" if sandbox is not None else os.getcwd()#obtain the current working directory，tell the user where the agent is running
+    tool_list = "\n".join(
+        f"- **{tool.name}**: " + ("External MCP tool." if tool.name.startswith("mcp__") else tool.description)
+        for tool in tools
+    )
+    uname = platform.uname()#obtain current system information like “Linux”
 
     return f"""\
 You are CoreCoder, an AI coding assistant running in the user's terminal.
@@ -28,7 +31,10 @@ You help with software engineering: writing code, fixing bugs, refactoring, expl
 
 # Tools
 {tool_list}
-
+{("Use code_search first to locate definitions, then read_file to inspect the cited lines."
+  if any(t.name == "code_search" for t in tools) else "")}
+{("Each bash call starts in /workspace. Local file tools and bash operate on the sandbox checkout."
+  if sandbox is not None else "")}
 # Rules
 1. **Read before edit.** Always read a file before modifying it.
 2. **edit_file for small changes.** Use edit_file for targeted edits; write_file only for new files or complete rewrites.

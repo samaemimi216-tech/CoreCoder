@@ -12,6 +12,10 @@ class Tool(ABC):
     """Minimal tool interface. Subclass this to add new capabilities."""
 
     name: str
+    fail_fast = False
+    read_only = False
+    workspace_mutation = True
+    sandbox_snapshot = False
     description: str
     parameters: dict  # JSON Schema for the function args
 

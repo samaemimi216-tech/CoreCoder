@@ -1,35 +1,12 @@
 # Three Ways to Extend Without Touching the Loop: MCP, Hooks, and Plan Mode
 
-By the end of article seven you had a working agent. Almost immediately you will want three things: plug in new tools (a filesystem service, a database service), run your own logic around tool calls (a check before every bash run), and occasionally make the agent read-only (a plan before any work). Those three wants are exactly the three additions in v0.6.0: `mcp.py` (237 lines), `hooks.py` (87 lines), and one boolean in `agent.py` about fifty lines deep. What they share is that none of them touches the main loop from articles one through six. This piece is about why "not touching the loop" is not restraint but the precondition that makes all three possible.
+By the end of article seven you had a working agent. The same tool registry can accept external MCP tools, hooks can observe calls, and plan mode can restrict permissions.
 
-## MCP: cutting the protocol down to the slice an agent uses
+## MCP tools through the SDK
 
-The Model Context Protocol is the standard for calling external tool services from an agent. The full spec has lifecycle management, capability negotiation, resource subscriptions, prompt templates, and sampling callbacks. `mcp.py` keeps only the slice an agent actually exercises: spawn a process, handshake, ask what tools it has, call them, and shut it down at the end.
+Each configured server uses the official Python SDK over stdio or Streamable HTTP. The client paginates discovery, validates input schemas, and registers tools as `mcp__server__tool`. The SDK handles request correlation for parallel calls. Remote tools use the existing consent and hook path. Connection failures raise an error. In the REPL, `/mcp reconnect <name>` reconnects and refreshes the tools.
 
-Servers live in `~/.corecoder/mcp.json`:
-
-```json
-{"mcpServers": {"fs": {"command": "npx", "args": ["-y", "some-fs-server", "/tmp"]}}}
-```
-
-Each server is a subprocess speaking JSON-RPC 2.0, one message per line over stdio. Startup sends `initialize`, then `tools/list` pulls the remote tools down, and each one is registered as `mcp__<server>__<tool>`. The rename does more than avoid collisions: article two established that a tool, inside the loop, is just a name, arguments, and a string result. A renamed remote tool takes the same registration path, so the consent layer, hooks, and the main loop treat it exactly like a built-in. Nothing downstream knows it came from outside.
-
-The real engineering is two threading problems. First, tool calls run concurrently (article five), so when several threads call the same server, how do responses find their callers? A daemon thread owns stdout and parks every response in a `_responses` dict under its request id; the caller waits on its own id:
-
-```python
-threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True).start()
-```
-
-Second, stdin is a single pipe, and two requests must never interleave their bytes, so a `_write_lock` serializes writes. One reader demultiplexing by id, one lock sequencing writes: that is the standard shape for talking both ways over one pipe, no queues and no event loop needed.
-
-The most deliberate part is failure handling. What happens when a server hangs, dies, or answers with garbage?
-
-```python
-# a server that hangs or dies fails that one call as an ordinary
-# error string; it never kills the loop
-```
-
-The failure surfaces as an ordinary error string from that one tool call. The model reads "this service is unavailable" and works around it; the main loop never even sees an exception. It is the same principle article three established for the model interface: the outside world can always break, and the loop must not break with it. And when a server does die, it stays down only until you ask otherwise: `/mcp` in the REPL lists every server with its state, and `/mcp reconnect <name>` spawns a fresh process and redoes the handshake. The tools the agent already holds route through the client, not the process, so they work again the moment the new handshake lands.
+Setup and transport boundaries are in the [architecture and benchmark guide](09-industrial-extensions.md).
 
 ## Hooks: allowed to veto, never allowed to kill
 
@@ -56,7 +33,7 @@ PostToolUse hooks only observe. There is also a safety net, because a hook is it
 TIMEOUT = 10  # seconds; a hung hook must not hang the agent
 ```
 
-On timeout the hook is skipped with a warning and the agent continues. The closing comment of the module states the whole design in one line: hooks assist the loop, they never get to kill it. A hook may veto a single call, but no hook can stop the agent. That is the same invariant as MCP's: everything at the perimeter is a guest, and guests may advise but never overturn the table.
+On timeout the hook is skipped with a warning and the agent continues. The closing comment of the module states the whole design in one line: hooks assist the loop, they never get to kill it. A hook may veto a single call, but no hook can stop the agent. MCP transport errors follow their own connection policy.
 
 ## Plan mode: a fifty-line boolean that outranks the whole permission layer
 

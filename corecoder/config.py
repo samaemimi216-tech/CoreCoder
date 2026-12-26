@@ -53,3 +53,12 @@ class Config:
             max_context_tokens=int(os.getenv("CORECODER_MAX_CONTEXT", "128000")),
             provider=os.getenv("CORECODER_PROVIDER", "openai"),
         )
+
+    def make_llm(self):
+        from .llm import LLM, LiteLLM
+
+        if not self.api_key:
+            raise ValueError("Set CORECODER_API_KEY, OPENAI_API_KEY or DEEPSEEK_API_KEY")
+        client = LiteLLM if self.provider == "litellm" else LLM
+        return client(model=self.model, api_key=self.api_key, base_url=self.base_url,
+                      temperature=self.temperature, max_tokens=self.max_tokens)

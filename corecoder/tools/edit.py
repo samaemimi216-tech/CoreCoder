@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from ..checkpoints import record as _record_checkpoint
+from ..sandbox_runner import edit_match
 from .base import Tool
 
 # track files changed this session for /diff
@@ -56,19 +57,9 @@ class EditFileTool(Tool):
                     content = p.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
                     return f"Error: {file_path} is not a UTF-8 text file (edit_file only edits text files)"
-                occurrences = content.count(old_string)
-
-                if occurrences == 0:
-                    preview = content[:500] + ("..." if len(content) > 500 else "")
-                    return (
-                        f"Error: old_string not found in {file_path}.\n"
-                        f"File starts with:\n{preview}"
-                    )
-                if occurrences > 1:
-                    return (
-                        f"Error: old_string appears {occurrences} times in {file_path}. "
-                        f"Include more surrounding lines to make it unique."
-                    )
+                error = edit_match(content, old_string)
+                if error is not None:
+                    return error
 
                 new_content = content.replace(old_string, new_string, 1)
                 _record_checkpoint(p)

@@ -7,6 +7,8 @@ from .base import Tool
 
 
 class ReadFileTool(Tool):
+    read_only = True
+    workspace_mutation = False
     name = "read_file"
     description = (
         "Read a file's contents with line numbers. "

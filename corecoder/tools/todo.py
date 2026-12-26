@@ -20,6 +20,7 @@ _VALID_STATUS = ("pending", "in_progress", "done")
 
 
 class TodoWriteTool(Tool):
+    workspace_mutation = False
     name = "todo_write"
     description = (
         "Manage the session task checklist. Pass the complete list every time; it fully "

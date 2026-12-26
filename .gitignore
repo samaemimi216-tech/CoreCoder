@@ -7,6 +7,8 @@ build/
 .eggs/
 *.egg
 .env
+.env.*
+!/.env.example
 .venv/
 venv/
 .mypy_cache/
@@ -15,3 +17,19 @@ venv/
 .DS_Store
 .pytest_cache/
 .tmp/
+
+.agent/
+
+# Local editor state
+.obsidian/
+
+# Local SQLite databases and sidecar files
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+
+# 本地评测的日志、补丁和结果
+/eval/results*

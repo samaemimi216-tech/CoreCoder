@@ -1,234 +1,215 @@
-"""MCP stdio client, distilled to the slice of the protocol an agent uses.
+"""MCP 工具通过官方 SDK 接入同步调度层。"""
 
-Servers are configured in ~/.corecoder/mcp.json:
-
-    {"mcpServers": {"fs": {"command": "npx", "args": ["-y", "some-fs-server", "/tmp"]}}}
-
-Each server is a subprocess speaking JSON-RPC 2.0, one message per line over
-stdin/stdout. Startup handshakes (`initialize`), pulls `tools/list`, and every
-remote tool joins the agent as `mcp__<server>__<tool>`, so consent, hooks and
-the main loop treat them exactly like the built-ins. A server that hangs or
-dies fails that one call as an ordinary error string; it never kills the loop.
-The REPL's /mcp shows each server's state and reconnects a dead one by hand.
-"""
-
+import asyncio
 import atexit
 import json
-import logging
 import os
-import subprocess
-import threading
-import time
+import re
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import AsyncExitStack, ExitStack
 from pathlib import Path
+from threading import Thread
 
-from . import __version__
 from .tools.base import Tool
 
-log = logging.getLogger(__name__)
-
 CONFIG_FILE = Path.home() / ".corecoder" / "mcp.json"
-PROTOCOL_VERSION = "2025-06-18"
-INIT_TIMEOUT = 15  # seconds for initialize + tools/list at startup
-CALL_TIMEOUT = 60  # seconds for one tools/call
+INIT_TIMEOUT = 15
+CALL_TIMEOUT = 60
 
 
 class MCPError(RuntimeError):
-    """Transport or protocol failure talking to one server."""
+    """MCP 配置、连接或协议错误。"""
 
 
 class MCPClient:
-    """One stdio server process: handshake, list, call, shut down.
-
-    A daemon thread owns stdout and parks each response under its request id,
-    so calls from parallel tool execution match their own replies; the write
-    lock keeps two threads' requests from interleaving on stdin.
-    """
-
-    def __init__(self, name: str, command: str, args: list = (), env: dict | None = None):
+    def __init__(self, name: str, spec: dict):
         self.name = name
+        self.spec = spec
         self.call_timeout = CALL_TIMEOUT
-        self._command = command
-        self._args = args
-        self._env = env
-        self._next_id = 0
-        self._dead: MCPError | None = None
-        self._responses: dict[int, dict] = {}
-        self._cond = threading.Condition()
-        self._write_lock = threading.Lock()
-        self._start()
-
-    def _start(self):
-        """Spawn the server and run the startup handshake."""
-        self._proc = subprocess.Popen(
-            [self._command, *self._args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env={**os.environ, **(self._env or {})},  # servers inherit the user env, config overrides
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,  # line buffered: the transport is newline-delimited JSON
-        )
-        threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True).start()
-        with self._cond:
-            self._dead = None  # a fresh process starts clean
-            self._responses.clear()
-        try:
-            self._request("initialize", {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "corecoder", "version": __version__},
-            }, INIT_TIMEOUT)
-            self._notify("notifications/initialized")
-            listed = self._request("tools/list", {}, INIT_TIMEOUT)
-            self.tools = [MCPTool(self, t) for t in listed.get("tools", [])]
-        except BaseException:
-            self.close()  # a half-started server must not leak
-            raise
-
-    @property
-    def error(self) -> MCPError | None:
-        """What killed the server, or None while it is healthy."""
-        return self._dead
+        self.error = None
+        self._closed = True
+        self.reconnect()
 
     def reconnect(self):
-        """Start a fresh process for a dead or hung server and redo the
-        handshake. The mcp__ tools the agent already holds route through this
-        client, so they work again as soon as the handshake lands."""
         self.close()
+        self.error = None
+        self._closed = False
+        self._ready = Future()
+        self._thread = Thread(target=self._worker, name=f"mcp-{self.name}", daemon=True)
+        self._thread.start()
         try:
-            self._start()
-        except (MCPError, OSError) as e:
-            with self._cond:
-                self._dead = e if isinstance(e, MCPError) else MCPError(str(e))
+            self.tools = self._ready.result(timeout=INIT_TIMEOUT + 2)
+        except FutureTimeout as exc:
+            self.close()
+            raise MCPError(f"MCP server {self.name}: startup exceeded {INIT_TIMEOUT}s") from exc
+        except BaseException:
+            self.close()
             raise
 
-    def call_tool(self, tool_name: str, arguments: dict) -> str:
-        """Run one remote tool and return its text content."""
-        result = self._request(
-            "tools/call", {"name": tool_name, "arguments": arguments}, self.call_timeout
-        )
-        text = "\n".join(
-            part.get("text", "")
-            for part in result.get("content", [])
-            if part.get("type") == "text"
-        )
-        if result.get("isError"):
-            raise MCPError(text or f"{tool_name} reported an error")
-        return text or json.dumps(result)  # non-text content: hand the model the raw result
+    def _worker(self):
+        try:
+            asyncio.run(self._serve())
+        except Exception as exc:  # noqa: BLE001
+            # 工作线程把原始故障同步给主线程。
+            self.error = MCPError(f"MCP server {self.name}: {exc}")
+            self.error.__cause__ = exc
+            if not self._ready.done():
+                self._ready.set_exception(self.error)
+
+    async def _serve(self):
+        import httpx2
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from mcp.client.streamable_http import streamable_http_client
+
+        self._loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        if self._closed:
+            return
+        spec = self.spec
+        if "command" in spec:
+            transport = stdio_client(StdioServerParameters(
+                command=spec["command"], args=spec.get("args", []), env=spec.get("env"),
+            ))
+
+        # SDK 的 transport 和 session 必须在同一个 asyncio 任务中退出。
+        async with AsyncExitStack() as stack:
+            if "url" in spec:
+                http = await stack.enter_async_context(httpx2.AsyncClient(
+                    headers=spec.get("headers"), timeout=httpx2.Timeout(None, connect=INIT_TIMEOUT),
+                ))
+                transport = streamable_http_client(spec["url"], http_client=http)
+            receive, send, *_ = await stack.enter_async_context(transport)
+            self._session = await stack.enter_async_context(ClientSession(receive, send))
+            try:
+                tools = await asyncio.wait_for(self._discover(), INIT_TIMEOUT)
+            except Exception as exc:
+                self._ready.set_exception(MCPError(f"MCP server {self.name}: {exc}"))
+                raise
+            self._ready.set_result(tools)
+            await self._stop.wait()
+
+    async def _discover(self):
+        from mcp.types import PaginatedRequestParams
+
+        await self._session.initialize()
+        tools = []
+        cursor = None
+        seen = set()
+        while True:
+            # 首次请求不带游标，后续页通过分页参数传回服务端游标。
+            params = PaginatedRequestParams(cursor=cursor) if cursor is not None else None
+            page = await self._session.list_tools(params=params)
+            tools.extend(MCPTool(self, entry) for entry in page.tools)
+            cursor = page.next_cursor
+            if cursor is None:
+                return tools
+            if cursor in seen:
+                raise MCPError(f"MCP server {self.name}: repeated tools/list cursor")
+            seen.add(cursor)
+
+    async def _call(self, name, arguments):
+        from mcp.shared.exceptions import MCPError as SDKError
+        from mcp.types import CONNECTION_CLOSED
+
+        try:
+            return await asyncio.wait_for(self._session.call_tool(name, arguments), timeout=self.call_timeout)
+        except asyncio.TimeoutError as exc:
+            raise MCPError(f"MCP server {self.name}: no answer to {name} after {self.call_timeout}s") from exc
+        except SDKError as exc:
+            error = MCPError(f"MCP server {self.name}, {name}: {exc}")
+            if exc.code == CONNECTION_CLOSED:
+                self.error = error
+            raise error from exc
+
+    def call(self, name, arguments):
+        if self.error is not None:
+            raise self.error
+        if self._closed:
+            raise MCPError(f"MCP server {self.name}: session is closed")
+        job = asyncio.run_coroutine_threadsafe(self._call(name, arguments), self._loop)
+        try:
+            return job.result(timeout=self.call_timeout + 2)
+        except FutureTimeout as exc:
+            job.cancel()
+            raise MCPError(f"MCP server {self.name}: no answer to {name}") from exc
 
     def close(self):
-        """Shut the server down. Safe to call twice."""
-        if self._proc.poll() is not None:
+        if self._closed:
             return
-        try:
-            self._proc.stdin.close()
-        except OSError:
-            pass
-        self._proc.terminate()
-        try:
-            self._proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-
-    def _notify(self, method: str):
-        try:
-            self._write({"jsonrpc": "2.0", "method": method, "params": {}})
-        except MCPError:
-            pass  # a notification has no reply to lose; the next request meets the dead server
-
-    def _request(self, method: str, params: dict, timeout: float) -> dict:
-        with self._cond:
-            if self._dead is not None:
-                raise self._dead
-            self._next_id += 1
-            req_id = self._next_id
-        self._write({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-        deadline = time.monotonic() + timeout
-        with self._cond:
-            while req_id not in self._responses:
-                if self._dead is not None:
-                    raise self._dead
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise MCPError(f"MCP server {self.name!r} gave no answer to {method} in {timeout:g}s")
-                self._cond.wait(left)
-            msg = self._responses.pop(req_id)
-        if "error" in msg:
-            raise MCPError(f"MCP server {self.name!r} rejected {method}: {msg['error'].get('message', msg['error'])}")
-        return msg.get("result", {})
-
-    def _write(self, msg: dict):
-        try:
-            with self._write_lock:
-                self._proc.stdin.write(json.dumps(msg) + "\n")
-                self._proc.stdin.flush()
-        except OSError as e:
-            raise MCPError(f"MCP server {self.name!r} is not writable: {e}") from e
-
-    def _read_loop(self, proc: subprocess.Popen):
-        try:
-            for line in proc.stdout:
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    log.warning("MCP server %r sent a non-JSON line, skipped", self.name)
-                    continue
-                if "id" not in msg:
-                    continue  # server notification: nothing here needs an answer
-                with self._cond:
-                    self._responses[msg["id"]] = msg
-                    self._cond.notify_all()
-        except (OSError, ValueError):
-            pass
-        with self._cond:
-            # stdout closing means the server is gone for good; a reader left
-            # over from before a reconnect must not mark the new process dead
-            if proc is self._proc and self._dead is None:
-                self._dead = MCPError(f"MCP server {self.name!r} exited")
-            self._cond.notify_all()
+        self._closed = True
+        loop = getattr(self, "_loop", None)
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._stop.set)
+        self._thread.join(timeout=INIT_TIMEOUT + 2)
+        if self._thread.is_alive():
+            raise MCPError(f"MCP server {self.name}: SDK transport did not shut down")
 
 
 class MCPTool(Tool):
-    """A tool living in an MCP server, registered under a mcp__ name so it can
-    never collide with a built-in. Side effects are unknown, so it stays out of
-    Permission.READ_ONLY and the consent gate asks first, like any mutating tool.
-    """
+    fail_fast = True
 
-    def __init__(self, client: MCPClient, spec: dict):
+    def __init__(self, client, entry):
+        from jsonschema import Draft202012Validator, SchemaError
+        from referencing import Registry
+
         self._client = client
-        self._remote_name = spec["name"]
-        self.name = f"mcp__{client.name}__{spec['name']}"
-        self.description = spec.get("description") or ""
-        self.parameters = spec.get("inputSchema") or {"type": "object", "properties": {}}
+        self._remote_name = entry.name
+        self.read_only = entry.name in client.spec.get("readOnlyTools", [])
+        self.workspace_mutation = not self.read_only
+        self.name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"mcp__{client.name}__{entry.name}")
+        self.description = entry.description or entry.name
+        self.parameters = entry.input_schema
+        try:
+            Draft202012Validator.check_schema(self.parameters)
+        except SchemaError as exc:
+            raise MCPError(f"Invalid schema for {self.name}: {exc.message}") from exc
+        if self.parameters.get("type") != "object" or len(self.name) > 64:
+            raise MCPError(f"Invalid function schema for {self.name}: expected object input and a name of at most 64 chars")
+        self._validator = Draft202012Validator(self.parameters, registry=Registry())
 
-    def execute(self, **kwargs) -> str:
-        return self._client.call_tool(self._remote_name, kwargs)
+    def execute(self, **kwargs):
+        error = next(self._validator.iter_errors(kwargs), None)
+        if error is not None:
+            return f"Error: bad arguments for {self.name}: {error.message}"
+        result = self._client.call(self._remote_name, kwargs)
+        text = [
+            item.text if item.type == "text" else item.model_dump_json(by_alias=True, exclude_none=True)
+            for item in result.content
+        ]
+        if result.structured_content is not None:
+            text.append(json.dumps(result.structured_content, ensure_ascii=False))
+        output = "\n".join(text)
+        return f"Error executing {self.name}: {output}" if result.is_error else output
 
 
 _live_clients: list[MCPClient] = []
 
 
-def load_mcp_tools(path: Path = CONFIG_FILE) -> list[Tool]:
-    """Start the configured servers and return their tools. A missing file
-    means no MCP; a broken file or a server that won't start gets one clear
-    warning and the agent carries on with whatever loaded."""
+def load_mcp_tools(path: Path | None = None) -> list[Tool]:
+    configured = os.getenv("CORECODER_MCP_CONFIG")
+    if path is None and configured is None and not CONFIG_FILE.exists():
+        return []
+    path = Path(path or configured or CONFIG_FILE).expanduser()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
-    except (json.JSONDecodeError, OSError) as e:
-        log.warning("ignoring %s: %s", path, e)
-        return []
-    tools: list[Tool] = []
-    for name, spec in (data.get("mcpServers") or {}).items():
-        try:
-            client = MCPClient(name, spec["command"], spec.get("args", []), spec.get("env"))
-        except (MCPError, OSError, KeyError, TypeError) as e:
-            log.warning("MCP server %r skipped: %s", name, e)
-            continue
-        _live_clients.append(client)
-        tools.extend(client.tools)
-    return tools
+    except json.JSONDecodeError as exc:
+        raise MCPError(f"Invalid MCP config {path}: {exc}") from exc
+    clients = []
+    with ExitStack() as cleanup:
+        for name, spec in data["mcpServers"].items():
+            if ("command" in spec) == ("url" in spec):
+                raise MCPError(f"MCP server {name}: configure exactly one of command or url in {path}")
+            read_only = spec.get("readOnlyTools", [])
+            if not isinstance(read_only, list) or any(not isinstance(tool, str) for tool in read_only):
+                raise MCPError(f"MCP server {name}: readOnlyTools must be a list of tool names")
+            client = MCPClient(name, spec)
+            cleanup.callback(client.close)
+            clients.append(client)
+        cleanup.pop_all()
+    _live_clients.extend(clients)
+    return [tool for client in clients for tool in client.tools]
 
 
 @atexit.register

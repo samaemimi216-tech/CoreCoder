@@ -39,6 +39,7 @@ corecoder
 
 第二篇我们加过一个查时间的 `now`，太小儿科。这次加个有用的：让 agent 能抓取一个网页或者 API 的文本内容。有了它，你的 agent 就能去读在线文档、查一个接口返回了什么，能力一下子打开了。
 
+
 新建 `corecoder/tools/fetch.py`：
 
 ```python

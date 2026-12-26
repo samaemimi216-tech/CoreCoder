@@ -2,7 +2,7 @@
 
 前两篇讲的是循环和工具，也就是 agent 的手脚。这一篇讲大脑接口：模型怎么接进来，流式输出怎么处理，provider 抽风了怎么扛，以及一个被很多教程跳过、但你上线后第一天就会关心的问题，这一轮到底花了多少钱。
 
-对应的文件是 `corecoder/llm.py`，349 行，是引擎里最大的单文件。它大，是因为它替你扛下了和真实 API 打交道时所有不优雅的部分。
+对应的文件是 `corecoder/llm.py`，367 行，是引擎里最大的单文件。它大，是因为它替你扛下了和真实 API 打交道时所有不优雅的部分。
 
 ## 一个赌注：大家都长得像 OpenAI
 
@@ -25,6 +25,13 @@ export OPENAI_API_KEY=sk-... OPENAI_BASE_URL=https://api.deepseek.com CORECODER_
 `LLM.chat()` 把消息发出去，开了 `stream=True`，然后一块一块地收。文本好办，来一块拼一块。真正麻烦的是工具调用，因为工具调用的参数也是流式吐出来的，一个调用的 JSON 参数会被切成好几个碎片，分散在多个 chunk 里到达，你得自己把它们按调用的次序缝回去。
 
 CoreCoder 用一个以 index 为键的字典来缝：
+
+流式格式，下面的python代码就是差不多的这个样子
+
+第 1 段：调用编号、工具名
+第 2 段：{"file_
+第 3 段：path": "
+第 4 段：README.md"}
 
 ```python
 tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
@@ -63,18 +70,34 @@ for idx in sorted(tc_map):
 
 ## token 是怎么数出来的
 
+1.本地估算不可靠：使用tokenizer各模型分词规则和特殊模板不同，客户端自行分词容易产生误差且成本高
+2.官方数据最权威：账单以提供商（Provider）为准，直接读取官方返回的 usage 字段才能确保计费精确
+3.流式传输需显式开启：流式响应默认不返回统计数据，必须在请求中配置 stream_options: {"include_usage": True}，服务商才会在最后一个数据块（Chunk）中返回 Token 消耗总量
+
 要算钱，先得知道每次调用花了多少 token。CoreCoder 不自己估，它问 provider 要准数。办法是在请求里加一个 `stream_options`：
 
 ```python
 params["stream_options"] = {"include_usage": True}
+#这一部分显式打开，最后一个chunk通常是空的，但是包含了需要的usage
 ```
 
 加了这个，provider 会在流的最后一个 chunk 里带回 `usage`，里头有 `prompt_tokens` 和 `completion_tokens`。代码在循环里接住它：
 
 ```python
+#规范的chunk(openai官方的)，但是如果是中转的api可能是脏脏的,如果直接total += chunk.usage.prompt_tokens，token为null就会报错导致整体出错
+"usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 45
+}#不规范的就是null
+"usage": {
+    "prompt_tokens": null,
+    "completion_tokens": null
+}
+```
+
+```python
 if chunk.usage:
-    # some providers send usage with null fields; coerce to 0 so the
-    # running totals below don't blow up on int + None
+#利用 Python 的短路求值，当左侧为 None（布尔值为 False）时，直接回退并取右侧的 0，保证结果永远是一个合法的 int
     prompt_tok = chunk.usage.prompt_tokens or 0
     completion_tok = chunk.usage.completion_tokens or 0
 ```
@@ -82,26 +105,40 @@ if chunk.usage:
 那个 `or 0` 不是多余的。有些 provider 会把 `usage` 发回来但字段是 `null`，要是直接拿去和累计值相加，`int + None` 会抛异常，把整个会话搞挂。一句 `or 0` 把这种脏数据压平。这又是一个「真实 API 不会按文档那么干净」的例子，写包装层的人得替上层把这些坑都垫平。
 
 数出来的 token 累加进 `total_prompt_tokens` 和 `total_completion_tokens`，CLI 的 `/tokens` 命令随时能查。
+整体链路如下：
+
+配置开启：请求时带上 stream_options={"include_usage": True}。
+
+流式遍历：逐个读取 SSE chunk，普通 chunk 负责打印文字。
+
+捕获终块：遇到带有 usage 的最后一个 chunk 时进入分支。
+
+安全清洗：通过 or 0 将潜在的 None 安全转换为 0。
+
+状态持久化：累加到客户端内存变量中（total_prompt_tokens += prompt_tok 等）。
+
+用户查询：用户在终端输入 /tokens，直接把内存里累加好的数据格式化输出，随时查看本次会话的 Token 消耗和估算成本。
 
 ## provider 抽风了，自己扛
 
-这是上一篇结尾埋的伏笔。主循环 `agent.py` 里没有任何重试逻辑，因为重试被下放到了这一层。`_call_with_retry` 负责扛住瞬时故障：
+这是上一篇结尾埋的伏笔。主循环 `agent.py` 里没有任何重试逻辑（主要承担 LLM 生成 $\to$ 解析 Tool Call $\to$ 执行工具 $\to$ 回填结果，不应该去处理底层丢包这些），因为重试被下放到了这一层。`_call_with_retry` 负责扛住瞬时故障，如果可以靠等一等自愈的错误就可以用下放层处理，进去agent更加简洁：
 
 ```python
 def _call_with_retry(self, params: dict, max_retries: int = 3):
+    #设置三次尝试
     """Retry on transient errors with exponential backoff."""
     for attempt in range(max_retries):
         try:
-            return self.client.chat.completions.create(**params)
+            return self.client.chat.completions.create(**params)#成功就直接返回调用
         except (RateLimitError, APITimeoutError, APIConnectionError):
-            if attempt == max_retries - 1:
-                raise
+"""RateLimitError：请求频次超限（HTTP 429）,APITimeoutError：请求超时,APIConnectionError：底层网络连接中断/无法建连"""
+            if attempt == max_retries - 1:#如果当前是最后一次尝试就直接raise抛出异常
+                raise#把刚才捕获到的网络/超时异常原封不动地抛给外部调用者，告诉调用方：“我已经重试了 3 次还是失败了，这是最后一次失败的具体原因”
             wait = 2 ** attempt
             time.sleep(wait)
         except APIError as e:
-            # retry 5xx server errors but not 4xx; base APIError has no
-            # status_code so read it defensively
             status_code = getattr(e, "status_code", None)
+            #getattr(对象, "属性名", 默认值) 的作用是：如果 e 包含 status_code，则取其整数值（如 500、401）；如果不存在该属性，则安全地返回 None，保证程序绝不在这里崩溃。
             if status_code and status_code >= 500 and attempt < max_retries - 1:
                 time.sleep(2 ** attempt)
             else:
@@ -185,7 +222,7 @@ Tokens: 12043 prompt + 3201 completion = 15244 total  (~$0.0621)
 
 ## 配置从哪来
 
-最后串一下 `config.py`（55 行）。它从环境变量读配置，带一个合理的优先级：
+最后串一下 `config.py`（64 行）。它从环境变量读配置，带一个合理的优先级：
 
 ```python
 api_key = (

@@ -8,8 +8,13 @@ from tests.conftest import get_tool
 
 
 def test_tool_count():
-    assert len(ALL_TOOLS) == 8
+    assert len(ALL_TOOLS) == 10
 
+#这里加一个之前抓取网页内容的检验程序，测试流程：准备输入 → 执行功能 → 检查输出
+def test_fetch_rejects_non_http():#以 test_ 开头，是因为 pytest 会按照命名规则自动发现测试函数
+    fetch = get_tool("fetch_url")#得到抓取工具
+    r = fetch.execute(url="file:///etc/passwd")#调用execute，检查抓取的网址是否是http开头的
+    assert "only http" in r # 我要求 r 的返回结果中必须出现 "only http"，否则就说明程序没有按我的预期工作
 
 def test_all_tools_have_valid_schema():
     for t in ALL_TOOLS:

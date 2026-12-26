@@ -4,7 +4,17 @@ agent 有一个绕不过去的物理约束：上下文窗口就那么大。
 
 而编码任务偏偏极其能产 token。模型读一个一千行的文件，那一千行连同行号全进了历史；跑一次测试，几百行输出全进了历史；grep 一下，几十个匹配全进了历史。一个稍微像样的任务转上十几轮，几万 token 就没了。窗口一旦塞满，要么 API 报错，要么你得砍历史，而砍历史砍不好，agent 就会「忘事」，前面读过的文件转头又读一遍，刚做过的决定又推翻重来。
 
-所以怎么在有限窗口里装下一个长任务，是 agent 工程里最硬核的子问题之一。这一篇看 `corecoder/context.py`（220 行）怎么解。
+所以怎么在有限窗口里装下一个长任务，是 agent 工程里最硬核的子问题之一。这一篇看 `corecoder/context.py`（222 行）怎么解。
+
+```message格式
+messages = [
+    {"role": "user", "content": "帮我检查代码"},
+    {"role": "assistant", "content": "好的，我来检查"},
+    {"role": "tool", "content": "工具返回的5000行代码"},
+    {"role": "assistant", "content": "我发现了一个Bug"},
+    {"role": "tool", "content": "工具返回的测试日志"}
+]
+```
 
 ## 分层，从轻到重
 
@@ -18,31 +28,76 @@ self._collapse_at = int(max_tokens * 0.90)   # 90% -> 硬折叠，最后手段
 
 `maybe_compress` 是调度者，它先估算当前用了多少 token，然后从轻到重地按需施加每一层，每施加一层就重新估一次，够了就停：
 
+```调用步骤
+① 当前 token 超过 50% 阈值
+          ↓
+② 调用 _snip_tool_outputs(messages)
+          ↓
+③ 遍历 messages，检查工具输出
+          ↓
+④ 判断是否满足截断条件：
+   - role == "tool"
+   - 内容超过 1500 字符
+   - 内容超过 6 行
+          ↓
+⑤ 满足条件，立即截断内容
+   m["content"] = snipped
+          ↓
+⑥ changed = True
+          ↓
+⑦ return changed（返回 True）
+          ↓
+⑧ 外层 if 判断返回值为 True
+          ↓
+⑨ compressed = True
+          ↓
+⑩ estimate_tokens(messages)
+   重新计算压缩后的 token 数量
+```
+
 ```python
+#这个if是每压缩一次就重新计算，70和90的压缩有一个大小比较，表明了token很多不代表消息很多，使用动态阈值处理
 def maybe_compress(self, messages, llm=None) -> bool:
-    current = estimate_tokens(messages)
+    current = estimate_tokens(messages)#先计算当前占用的token，压缩先关上
     compressed = False
 
     if current > self._snip_at:
         if self._snip_tool_outputs(messages):
             compressed = True
             current = estimate_tokens(messages)
-
+#这里进行判定超过了70的限度，并且历史消息超过十条，然后进行llm总结前面进行摘要处理，最近的8条不总结保留原对话
     if current > self._summarize_at and len(messages) > 10:
         if self._summarize_old(messages, llm, keep_recent=8):
             compressed = True
             current = estimate_tokens(messages)
-
+#如果前面的都无法解决只能使用最后的了
     if current > self._collapse_at and len(messages) > 4:
         self._hard_collapse(messages, llm)
         compressed = True
 
     return compressed
 ```
+90%压缩效果如下
+
+```
+压缩前：
+系统消息
+用户需求
+历史分析
+大量工具调用
+大量修改记录
+多轮测试过程
+最近执行内容
+
+压缩后：
+必要的系统消息
+任务历史的高度浓缩摘要
+少量关键近期上下文
+```
 
 上一篇和上上篇里那两处 `self.context.maybe_compress(...)`，调的就是这里。它在每次发请求前、每轮工具执行后都喊一声，但绝大多数时候窗口没满，这函数什么都不做就返回了。压缩是惰性的，只在真要撞墙时才花力气。
 
-至于 token 怎么估的，`estimate_tokens` 用了一个糙到可爱的办法：字符数除以 3。
+至于 token 怎么估的，`estimate_tokens` 用了一个糙到可爱的办法：字符数除以 3，大概估算token，字符数≠token
 
 ```python
 def _approx_tokens(text: str) -> int:
@@ -57,18 +112,23 @@ def _approx_tokens(text: str) -> int:
 第一层 `_snip_tool_outputs` 是最便宜的，不调模型，纯文本处理。它把超过 1500 字符的工具结果，截成只留头三行和尾三行：
 
 ```python
-content = m.get("content", "")
+content = m.get("content", "")#有content就取值，没有就空字符串
 if len(content) <= 1500:
     continue
-lines = content.splitlines()
-if len(lines) <= 6:
+lines = content.splitlines()#拆解成一行一行的，用换行符拆解
+if len(lines) <= 6:#只要前三行后三行，中间给一个省略提示
     continue
 snipped = (
     "\n".join(lines[:3])
     + f"\n... ({len(lines)} lines, snipped to save context) ...\n"
     + "\n".join(lines[-3:])
 )
-m["content"] = snipped
+m["content"] = snipped#原有的文本替换为压缩之后的
+```
+
+```python 小工具里面的代码就是用的这个让只压缩工具输出，如果当前消息不是工具消息，就跳过 这个！=是不等于的意思
+  if m.get("role") != "tool":
+        continue
 ```
 
 这一层背后有个我觉得很漂亮的洞察：工具输出是有保质期的。
@@ -87,6 +147,7 @@ old = messages[:split]
 tail = messages[split:]
 
 summary = self._get_summary(old, llm)
+#老对话进行提取摘要，这边默认是保留最新八条，前面的都压缩，然后tail就是保留的，直接把原本的message清空然后给到压缩和tail
 
 messages.clear()
 messages.append({
@@ -124,7 +185,7 @@ def _safe_split(messages: list[dict], keep_recent: int) -> int:
     message has no preceding tool_calls and OpenAI-compatible APIs reject it.
     """
     split = max(0, len(messages) - keep_recent)
-    while split > 0 and messages[split].get("role") == "tool":
+    while split > 0 and messages[split].get("role") == "tool":#使用while可以一直回退，if只能实现一次
         split -= 1
     return split
 ```

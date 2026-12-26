@@ -5,7 +5,6 @@ these tests need no shell and run the same on Windows.
 """
 
 import json
-import logging
 import sys
 from pathlib import Path
 
@@ -49,8 +48,8 @@ for line in sys.stdin:
         result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
                   "serverInfo": {"name": "fake", "version": "0.1"}}
     elif method == "tools/list":
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {}}) + "\\n")
-        result = {"tools": TOOLS}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "listed"}}) + "\\n")
+        result = {"tools": TOOLS[2:]} if params.get("cursor") else {"tools": TOOLS[:2], "nextCursor": "next"}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments") or {}
         if name == "crash":
@@ -69,6 +68,7 @@ for line in sys.stdin:
 
 @pytest.fixture
 def server_script(tmp_path):
+    pytest.importorskip("mcp")
     script = tmp_path / "fake_server.py"
     script.write_text(FAKE_SERVER, encoding="utf-8")
     return script
@@ -130,20 +130,17 @@ def test_parallel_calls_to_one_server_dont_cross_wires(mcp_config):
     assert results == {"c1": "echo: one", "c2": "echo: two"}
 
 
-def test_server_crash_mid_call_fails_without_killing_the_loop(mcp_config):
+def test_server_crash_raises_and_keeps_history_valid(mcp_config):
     agent = _agent(
         [LLMResponse(tool_calls=[ToolCall(id="c1", name="mcp__fake__crash", arguments={})]),
-         LLMResponse(tool_calls=[_echo_call("c2")]),
          LLMResponse(content="still alive")],
         load_mcp_tools(mcp_config),
     )
 
-    assert agent.chat("go") == "still alive"
-    crash_result = agent.messages[2]
-    assert "Error executing mcp__fake__crash" in crash_result["content"]
-    assert "exited" in crash_result["content"]
-    # the server stays dead: the next call on it fails clean too
-    assert "exited" in agent.messages[4]["content"]
+    with pytest.raises(MCPError, match="Connection closed"):
+        agent.chat("go")
+    assert agent.messages[2]["tool_call_id"] == "c1"
+    assert agent.chat("continue") == "still alive"
 
 
 def test_a_slow_server_times_out_the_call(mcp_config):
@@ -155,14 +152,15 @@ def test_a_slow_server_times_out_the_call(mcp_config):
 
 def test_a_tool_level_error_surfaces_its_message(mcp_config):
     fail = next(t for t in load_mcp_tools(mcp_config) if t.name == "mcp__fake__fail")
-    with pytest.raises(MCPError, match="bad input near 42"):
-        fail.execute()
+    assert "bad input near 42" in fail.execute()
 
 
-def test_missing_config_means_no_mcp(tmp_path, caplog):
-    with caplog.at_level(logging.WARNING):
-        assert load_mcp_tools(tmp_path / "nope.json") == []
-    assert caplog.records == []
+def test_default_mcp_config_is_optional_but_explicit_config_must_exist(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp, "CONFIG_FILE", tmp_path / "nope.json")
+    monkeypatch.delenv("CORECODER_MCP_CONFIG", raising=False)
+    assert load_mcp_tools() == []
+    with pytest.raises(FileNotFoundError):
+        load_mcp_tools(mcp.CONFIG_FILE)
 
 
 def test_shipped_examples_match_the_loader_contract():
@@ -181,22 +179,18 @@ def test_shipped_examples_match_the_loader_contract():
             assert isinstance(spec.get("env", {}), dict), f"{path.name}: {name} env not a dict"
 
 
-def test_broken_config_is_ignored_with_one_warning(tmp_path, caplog):
+def test_broken_config_raises_with_its_path(tmp_path):
     bad = tmp_path / "mcp.json"
     bad.write_text("{not json")
-    with caplog.at_level(logging.WARNING):
-        assert load_mcp_tools(bad) == []
-    assert len(caplog.records) == 1
-    assert "ignoring" in caplog.records[0].getMessage()
+    with pytest.raises(MCPError, match="Invalid MCP config.*mcp.json"):
+        load_mcp_tools(bad)
 
 
-def test_an_unstartable_server_is_skipped_with_one_warning(tmp_path, caplog):
+def test_an_unstartable_server_raises_with_its_name(tmp_path, server_script):
     cfg = tmp_path / "mcp.json"
     cfg.write_text(json.dumps({"mcpServers": {"ghost": {"command": "not-a-real-binary-xyz"}}}))
-    with caplog.at_level(logging.WARNING):
-        assert load_mcp_tools(cfg) == []
-    assert len(caplog.records) == 1
-    assert "ghost" in caplog.records[0].getMessage()
+    with pytest.raises(MCPError, match="ghost"):
+        load_mcp_tools(cfg)
 
 
 def test_mcp_tools_sit_behind_the_consent_gate():
@@ -228,22 +222,22 @@ def test_mcp_command_lists_each_server_and_its_state(mcp_config, monkeypatch, ca
 def test_mcp_command_marks_a_dead_server_with_its_error(mcp_config, monkeypatch, capsys):
     tools = load_mcp_tools(mcp_config)
     crash = next(t for t in tools if t.name == "mcp__fake__crash")
-    with pytest.raises(MCPError, match="exited"):
+    with pytest.raises(MCPError, match="Connection closed"):
         crash.execute()
 
     repl_with(monkeypatch, _agent([], tools), ["/mcp", "quit"])
 
     out = capsys.readouterr().out
-    assert "dead" in out and "exited" in out and "/mcp reconnect fake" in out
+    assert "dead" in out and "Connection closed" in out and "/mcp reconnect fake" in " ".join(out.split())
 
 
 def test_mcp_reconnect_revives_a_dead_server(mcp_config, monkeypatch, capsys):
     tools = load_mcp_tools(mcp_config)
     echo = next(t for t in tools if t.name == "mcp__fake__echo")
     crash = next(t for t in tools if t.name == "mcp__fake__crash")
-    with pytest.raises(MCPError, match="exited"):
+    with pytest.raises(MCPError, match="Connection closed"):
         crash.execute()
-    with pytest.raises(MCPError, match="exited"):
+    with pytest.raises(MCPError, match="Connection closed"):
         echo.execute(text="while dead")
 
     repl_with(monkeypatch, _agent([], tools), ["/mcp reconnect fake", "quit"])
@@ -256,10 +250,10 @@ def test_mcp_reconnect_revives_a_dead_server(mcp_config, monkeypatch, capsys):
 def test_mcp_reconnect_failure_keeps_the_server_dead(mcp_config, monkeypatch, capsys):
     tools = load_mcp_tools(mcp_config)
     crash = next(t for t in tools if t.name == "mcp__fake__crash")
-    with pytest.raises(MCPError, match="exited"):
+    with pytest.raises(MCPError, match="Connection closed"):
         crash.execute()
     client = mcp._live_clients[0]
-    client._command = "not-a-real-binary-xyz"  # the server can no longer be spawned
+    client.spec["command"] = "not-a-real-binary-xyz"  # the server can no longer be spawned
 
     repl_with(monkeypatch, _agent([], tools), ["/mcp reconnect fake", "quit"])
 
@@ -277,3 +271,38 @@ def test_mcp_command_with_no_servers_or_bad_arguments(monkeypatch, capsys):
     assert "No MCP server named 'ghost'" in out
     assert "Usage: /mcp" in out
     assert agent.messages == []  # none of it reached the model
+
+
+def test_streamable_http_discovers_and_calls_tools(tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    import httpx2
+
+    requests = []
+
+    def respond(request):
+        if request.method != "POST":
+            return httpx2.Response(405)
+        message = json.loads(request.content)
+        method = message["method"]
+        requests.append(method)
+        assert request.headers["authorization"] == "Bearer example"
+        if method == "initialize":
+            result = {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "mock", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "lookup", "inputSchema": {"type": "object"}}]}
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "found"}]}
+        else:
+            return httpx2.Response(202)
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    client = httpx2.AsyncClient
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: client(transport=httpx2.MockTransport(respond), **kwargs))
+    config = tmp_path / "http.json"
+    config.write_text(json.dumps({"mcpServers": {"docs": {"url": "http://example.test/mcp",
+                      "headers": {"Authorization": "Bearer example"}}}}))
+    tool, = load_mcp_tools(config)
+    assert tool.name == "mcp__docs__lookup"
+    assert tool.execute() == "found"
+    assert requests == ["initialize", "notifications/initialized", "tools/list", "tools/call"]

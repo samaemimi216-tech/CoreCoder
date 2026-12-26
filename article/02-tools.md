@@ -8,7 +8,7 @@ CoreCoder 给了模型八个工具：`bash`、`read_file`、`write_file`、`edit
 
 ## 一个工具长什么样
 
-所有工具继承自 `tools/base.py` 里的 `Tool`，整个基类 32 行：
+所有工具继承自 `tools/base.py` 里的 `Tool`，整个基类 36 行：
 
 ```python
 class Tool(ABC):
@@ -56,33 +56,52 @@ ALL_TOOLS = [
 想加工具，往这个列表里塞一个实例就行。这件事我们留到本篇最后真做一次。
 
 ## edit_file：一个看着平平无奇的关键创新
+这个不让模型按“第几行”修改，也不让它重写整个文件，而是让它提供一段精确的旧文本，再把这段文本替换成新文本。
 
 八个工具里，如果只能挑一个讲，我会挑 `edit_file`。因为「让模型修改一个已有文件」这个看似简单的需求，背后死过好几条路。
 
-第一条死路是让模型按行号打补丁，比如「把第 42 行换成这样」。问题是模型对行号的感知极不可靠，它脑子里的第 42 行和文件里真实的第 42 行经常对不上，差一行就改错地方。而且只要文件在前面被动过一次，后面所有行号全部漂移。
+第一条死路是让模型按行号打补丁，比如「把第 42 行换成这样」。问题是模型对行号的感知极不可靠，原有的42行新增之后就变成43但是还要改42，大模型就傻逼了，差一行就改错地方。而且只要文件在前面被动过一次，后面所有行号全部漂移。
 
 第二条死路是让模型把整个文件重写一遍发回来。小文件还行，文件一大，又慢又贵，而且模型在「誊抄」那些它不该动的部分时，会时不时手滑改掉一两个字符，你还很难发现。
 
-第三条死路是让模型生成标准的 diff/patch 格式。听上去优雅，实际上模型生成那种带 `@@ -42,7 +42,8 @@` 行号头的统一 diff，错误率高得让人头疼，那套上下文行数和偏移量它算不准。
+第三条死路是让模型生成标准的 diff/patch 格式。听上去优雅，实际上模型生成那种带 `@@ -42,7 +42,8 @@` 行号头的统一 diff，错误率高得让人头疼，那套上下文行数和偏移量它算不准，行号，上下文范围增减数量这些真的很难处理
 
 Claude Code 的解法，也是 CoreCoder 照搬的解法，是第四条路：搜索替换，外加一个唯一性约束。模型给出一段「要找的原文」和「替换成的新文」，工具在文件里找这段原文，要求它恰好出现一次，然后替换。看 `tools/edit.py` 的核心：
 
 ```python
 occurrences = content.count(old_string)
-
-if occurrences == 0:
+#content为列表，列表.count（）统计文本，列表.replace（）替换
+if occurrences == 0:#没找到就返回文件开头，可以重新调整
     preview = content[:500] + ("..." if len(content) > 500 else "")
     return (
         f"Error: old_string not found in {file_path}.\n"
         f"File starts with:\n{preview}"
     )
-if occurrences > 1:
+if occurrences > 1:#找到很多个就说明旧文本不够具体，工具无法确定具体改哪一部分
     return (
         f"Error: old_string appears {occurrences} times in {file_path}. "
         f"Include more surrounding lines to make it unique."
     )
 
 new_content = content.replace(old_string, new_string, 1)
+
+#这个流程简化为：
+# 1. 统计旧文本出现次数
+occurrences = content.count(old_string)
+
+# 2. 没找到，拒绝修改
+if occurrences == 0:
+    return "Error"
+
+# 3. 找到多个，拒绝修改
+if occurrences > 1:
+    return "Error"
+
+# 4. 恰好找到一个，替换它，即使后面的情况发生变化，也最多替换一处，不要批量修改整个文件。
+
+new_content = content.replace(old_string, new_string, 1)
+
+
 ```
 
 精妙之处全在那个「恰好一次」。
@@ -91,10 +110,12 @@ new_content = content.replace(old_string, new_string, 1)
 
 这个约束把「改文件」这件事从一个模糊问题变成了一个确定问题。模型不需要懂行号，不需要会算偏移，它只需要原样引用一段它想改的代码，工具来保证这段引用没有歧义。Claude Code 的系统提示词里专门叮嘱模型「old_string 必须在文件里唯一」，CoreCoder 的提示词里也有同一条规则。这是一个用约束换可靠性的典范设计。
 
-替换完，工具还会生成一段统一 diff 返回给模型和用户：
+替换完，工具还会生成一段统一 diff（修改前的文件和修改后的文件之间的差异记录） 返回给模型和用户：
 
 ```python
 diff = _unified_diff(content, new_content, str(p))
+#content 是修改前的文件内容；new_content 是修改后的文件内容；_unified_diff(...) 负责比较两者；
+返回的结果保存到 diff 变量中。
 return f"Edited {file_path}\n{diff}"
 ```
 
@@ -155,13 +176,27 @@ if warning:
 
 v0.6.0 在「调用前后」这条缝上又加了三样东西。它们不改变工具本身，改的是一次调用从「模型想调」到「真的执行」之间还经过谁。
 
-第一个是 plan 模式，第三道闸，而且权限最高。`agent.py` 里它就一行判断：`self.plan_mode and tc.name not in Permission.READ_ONLY`，命中就拒绝，连 `--yes` 都压不过它。这个次序是刻意的：用户开 plan 模式就是想让 agent 先只读地读一遍代码再说，这时候任何「我已经授权过了」都不该生效。模型收到的拒绝消息也不是一句冷冰冰的报错，而是一段解释 plan 模式是什么的话，让它知道自己该先把计划讲清楚。只读先行、改动靠后，这个模式值得记住，因为它几乎是零成本的：一个布尔值，加在白名单判断前面。
+第一个是 plan 模式（先允许模型调查、阅读和分析，但暂时不允许它修改任何东西，只读不改），第三道闸，而且权限最高。`agent.py` 里它就一行判断：`self.plan_mode and tc.name not in Permission.READ_ONLY`，命中就拒绝，连 `--yes` 都压不过它。这个次序是刻意的：用户开 plan 模式就是想让 agent 先只读地读一遍代码再说，这时候任何「我已经授权过了」都不该生效。模型收到的拒绝消息也不是一句冷冰冰的报错，而是一段解释 plan 模式是什么的话，让它知道自己该先把计划讲清楚。只读先行、改动靠后，这个模式值得记住，因为它几乎是零成本的：一个布尔值，加在白名单判断前面。
 
 第二个是 hooks。`~/.corecoder/hooks.json` 里用户可以挂 shell 命令，分 PreToolUse 和 PostToolUse 两种。Pre 钩子在授权检查之前触发（`agent.py` 里就是 `_pre_hooks(tc) or self._permit(tc)` 这一个 `or` 决定先后），返回码 2 表示否决，否决理由从 stderr 原样喂回模型，模型拿到的是一个能读懂、能修正的文本，而不是一个异常栈。Post 钩子只能旁观，永远不能拦。还有一个更关键的取舍：钩子挂了、超时了、返回码不对，都只是记一条 warning 然后跳过。钩子是建议者，不是法官，主循环的命不能交给用户随手写的一段 shell。
 
 第三个是 MCP。`mcp.py` 里每个 server 是一个子进程，走 stdio 上一行一条的 JSON-RPC：启动握手、`tools/list` 拉清单，然后每个远程工具以 `mcp__server__tool` 的名字登记进工具表，从此授权、hooks、plan 模式对它们和内置工具一视同仁。值得学的是这个「一视同」是怎么来的：不是靠 MCP 代码里写多少特殊分支，而是因为工具边界本身（`Tool` 基类加上面三道闸）定义得够干净，外部工具只是又一个实现类。一个挂着死掉的 server 最坏也就是那一次调用返回个错误字符串，循环照转。
 
 这三块都属于「进阶件」：它们不在 agent 的骨架上，骨架仍然是那个循环加八件工具。但它们回答的是同一个问题——一次工具调用前后，还有谁能说话。答案从「两道闸」变成了「两道闸加一圈可插拔的旁路」，而旁路的每一环都被设计成「坏了也不拖累主循环」。
+
+实际模型调用工具流程：
+
+模型想调用工具
+      ↓
+PreToolUse hook 检查
+      ↓
+plan 模式检查
+      ↓
+普通权限检查 / 用户确认
+      ↓
+真正执行工具
+      ↓
+PostToolUse hook 记录结果
 
 ## 动手：写你自己的第一个工具
 
@@ -173,6 +208,9 @@ v0.6.0 在「调用前后」这条缝上又加了三样东西。它们不改变�
 import time
 from .base import Tool
 
+Tool = 工具必须遵守的插座标准
+NowTool = 插入这个标准插座的新设备
+Agent = 只认这个插座，不关心设备内部怎么工作
 
 class NowTool(Tool):
     name = "now"

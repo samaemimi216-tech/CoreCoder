@@ -13,8 +13,9 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from openai import APIConnectionError, APIError, APITimeoutError, BadRequestError, OpenAI, RateLimitError
+from openai import APIConnectionError, APIError, APITimeoutError, BadRequestError, DefaultHttpxClient, OpenAI, RateLimitError
 
 
 @dataclass
@@ -22,6 +23,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict
+    argument_error: str | None = None
 
 
 @dataclass
@@ -30,6 +32,8 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    usage_reported: bool = False
+    usage_complete: bool = True
 
     @property
     def message(self) -> dict:
@@ -127,7 +131,11 @@ class LLM:
         **kwargs,
     ):
         self.model = model
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        endpoint = urlsplit(base_url or "")
+        # 本地推理请求直接走回环地址，不初始化系统代理。
+        local = endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+        http_client = DefaultHttpxClient(trust_env=False) if local else None
+        self.client = OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
         self.extra = kwargs  # temperature, max_tokens, etc.
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
@@ -189,7 +197,9 @@ class LLM:
                         raise
                     params.pop("stream_options")
             try:
-                return self._drain(stream, on_token, on_reasoning)
+                response = self._drain(stream, on_token, on_reasoning)
+                response.usage_complete = attempt == 0
+                return response
             except (RateLimitError, APITimeoutError, APIConnectionError) as e:
                 last_err = e
             except APIError as e:
@@ -212,6 +222,7 @@ class LLM:
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
         prompt_tok = 0
         completion_tok = 0
+        usage_reported = False
 
         for chunk in stream:
             # usage info comes in the final chunk; getattr-style reads stay safe
@@ -220,8 +231,11 @@ class LLM:
             if usage:
                 # some providers send usage with null fields; coerce to 0 so the
                 # running totals below don't blow up on int + None
-                prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
-                completion_tok = getattr(usage, "completion_tokens", 0) or 0
+                prompt = getattr(usage, "prompt_tokens", None)
+                completion = getattr(usage, "completion_tokens", None)
+                if prompt is not None and completion is not None:
+                    prompt_tok, completion_tok = prompt, completion
+                    usage_reported = True
 
             if not getattr(chunk, "choices", None):
                 continue
@@ -260,11 +274,14 @@ class LLM:
         parsed: list[ToolCall] = []
         for idx in sorted(tc_map):
             raw = tc_map[idx]
+            error = None
             try:
                 args = json.loads(raw["args"])
-            except (json.JSONDecodeError, KeyError):
-                args = {}
-            parsed.append(ToolCall(id=raw["id"], name=raw["name"], arguments=args))
+                if not isinstance(args, dict):
+                    error = "expected a JSON object"
+            except json.JSONDecodeError as exc:
+                error = exc.msg
+            parsed.append(ToolCall(raw["id"], raw["name"], {} if error else args, error))
 
         self.total_prompt_tokens += prompt_tok
         self.total_completion_tokens += completion_tok
@@ -274,6 +291,7 @@ class LLM:
             tool_calls=parsed,
             prompt_tokens=prompt_tok,
             completion_tokens=completion_tok,
+            usage_reported=usage_reported,
         )
 
     def _call_with_retry(self, params: dict, max_retries: int = 3):

@@ -9,11 +9,13 @@ The sub-agent runs to completion and returns a text summary.
 """
 
 from typing import ClassVar
+from uuid import uuid4
 
 from .base import Tool
 
 
 class AgentTool(Tool):
+    workspace_mutation = False
     name = "agent"
     description = (
         "Spawn a sub-agent to handle a complex sub-task independently. "
@@ -43,6 +45,7 @@ class AgentTool(Tool):
         from ..agent import Agent
 
         parent = self._parent_agent
+        child = uuid4().hex
         sub = Agent(
             llm=parent.llm,
             tools=[t for t in parent.tools if t.name != "agent"],  # no recursive agents
@@ -51,6 +54,12 @@ class AgentTool(Tool):
             # the sub-agent answers to the same consent layer and hooks as the parent
             permission=parent.permission,
             hooks=parent.hooks,
+            trace=parent.trace,
+            sandbox=parent.sandbox,
+            parent_turn=parent._turn.id if parent._turn else None,
+            project=parent.project,
+            workspace=parent.workspace,
+            record_child=lambda kind, data: parent._record("subagent", {"child": child, "kind": kind, **data}),
         )
 
         # a sub-agent failure comes back as text, never propagates into the parent
@@ -65,8 +74,6 @@ class AgentTool(Tool):
             if len(result) > 5000:
                 result = result[:4500] + "\n... (sub-agent output truncated)"
             return f"[Sub-agent completed]\n{result}"
-        except Exception as e:  # noqa: BLE001
-            return f"Sub-agent error: {e}"
         finally:
             if get_tracked_cwd() != parent_cwd:
                 set_tracked_cwd(parent_cwd)

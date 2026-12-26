@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 _CJK_RE = re.compile(r"[一-鿿㐀-䶿豈-﫿　-〿＀-･]")
 _SYMBOL_RE = re.compile(r"[^\w\s]")
+_SUMMARY_SECTIONS = ("[已完成]", "[已排除的错误路径]", "[当前阻塞点]", "[下一步动作]")
+_OBSERVATION_TOOLS = { "read_file","code_search", "grep", "glob","fetch_url"}#白名单
 
 
 def _approx_tokens(text: str) -> int:
@@ -53,6 +55,31 @@ class ContextManager:
         self._summarize_at = int(max_tokens * 0.70)  # 70% -> LLM summarize
         self._collapse_at = int(max_tokens * 0.90)   # 90% -> hard collapse
 
+    @staticmethod
+    def observation(tool, args, output, round_number):
+        if tool not in _OBSERVATION_TOOLS:
+            return {}
+        if tool == "read_file":
+            path = args.get("file_path", "?")
+            lines = [int(match[1]) for line in output.splitlines() if (match := re.match(r"^(\d+)\t", line))]
+            span = f" L{lines[0]}-L{lines[-1]}" if lines else ""
+            subject = f"{path}{span} 的读取结果，如需细节请重新读取"
+        else:
+            query = args.get("query") or args.get("pattern") or args.get("url") or ""
+            subject = f"{tool} {str(query)[:120]} 的检索结果，如需细节请重新检索"
+        return {"observation": subject, "round": round_number}
+
+    @staticmethod
+    def offload(messages, round_number):
+        changed = False
+        for message in messages:
+            # 保留最近 3 轮的工具结果；从第 4 轮开始卸载较早的大段观察输出。
+            if (message.get("observation") and not message.get("pinned")
+                    and round_number - message["round"] >= 4 and len(message["content"]) > 1000):
+                message["content"] = f"[已卸载: {message['observation']}]"
+                changed = True
+        return changed
+
     def maybe_compress(self, messages: list[dict], llm: LLM | None = None) -> bool:
         """Apply compression layers as needed. Returns True if any compression happened."""
         current = estimate_tokens(messages)
@@ -70,8 +97,7 @@ class ContextManager:
 
         # Layer 3: hard collapse - last resort
         if current > self._collapse_at and len(messages) > 4:
-            self._hard_collapse(messages, llm)
-            compressed = True
+            compressed = self._hard_collapse(messages, llm) or compressed
 
         return compressed
 
@@ -84,7 +110,7 @@ class ContextManager:
         """
         changed = False
         for m in messages:
-            if m.get("role") != "tool":
+            if m.get("role") != "tool" or m.get("pinned") or m.get("observation"):
                 continue
             content = m.get("content", "")
             if len(content) <= 1500:
@@ -122,68 +148,43 @@ class ContextManager:
             return False
 
         split = self._safe_split(messages, keep_recent)
-        old = messages[:split]
-        tail = messages[split:]
-
-        summary = self._get_summary(old, llm)
-
-        messages.clear()
-        messages.append({
-            "role": "user",
-            "content": f"[Context compressed - conversation summary]\n{summary}",
-        })
-        messages.append({
-            "role": "assistant",
-            "content": "Got it, I have the context from our earlier conversation.",
-        })
-        messages.extend(tail)
-        return True
+        return self._replace_history(messages, split, llm)
 
     def _hard_collapse(self, messages: list[dict], llm: LLM | None):
-        """Layer 3: Emergency compression. Keep only last 4 messages + summary."""
-        split = self._safe_split(messages, 4 if len(messages) > 4 else 2)
-        tail = messages[split:]
-        summary = self._get_summary(messages[:split], llm)
+        """保留锚点和最近几个完整消息单元。"""
+        split = self._safe_split(messages, 4)
+        return self._replace_history(messages, split, llm)
 
-        messages.clear()
-        messages.append({
-            "role": "user",
-            "content": f"[Hard context reset]\n{summary}",
-        })
-        messages.append({
-            "role": "assistant",
-            "content": "Context restored. Continuing from where we left off.",
-        })
-        messages.extend(tail)
+    def _replace_history(self, messages, split, llm):
+        old = [message for message in messages[:split] if not message.get("pinned")]
+        if not old:
+            return False
+        anchors = [message for message in messages[:split] if message.get("pinned")]
+        summary = self._get_summary(old, llm)
+        messages[:] = [
+            *anchors,
+            {"role": "user", "content": f"[Context compressed - conversation summary]\n{summary}"},
+            *messages[split:],
+        ]
+        return True
 
     def _get_summary(self, messages: list[dict], llm: LLM | None) -> str:
-        """Generate summary via LLM or fallback to extraction."""
-        flat = self._flatten(messages)
-
-        if llm:
-            try:
-                resp = llm.chat(
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "Compress this conversation into a brief summary. "
-                                "Preserve: file paths edited, key decisions made, "
-                                "errors encountered, current task state. "
-                                "Drop: verbose command output, code listings, "
-                                "redundant back-and-forth."
-                            ),
-                        },
-                        {"role": "user", "content": flat[:15000]},
-                    ],
-                )
-                return resp.content
-            except Exception:  # noqa: BLE001, S110
-                # summarization is best-effort; fall back to extraction below
-                pass
-
-        # fallback: extract key lines
-        return self._extract_key_info(messages)
+        if llm is None:
+            facts = self._extract_key_info(messages)
+            return "\n".join(f"{label}\n{value}" for label, value in zip(_SUMMARY_SECTIONS, (facts, "未知", "未知", "待确认")))
+        resp = llm.chat(messages=[
+            {"role": "system", "content": (
+                "Summarize the conversation as exactly these four headings in order, with content under each. "
+                "Preserve paths, decisions and observed errors. Use 未知 for missing facts.\n"
+                + "\n".join(_SUMMARY_SECTIONS)
+            )},
+            {"role": "user", "content": self._flatten(messages)[:15000]},
+        ])
+        headings = [tag for line in resp.content.splitlines()
+                    if (tag := line.lstrip("# ").split("]", 1)[0] + "]") in _SUMMARY_SECTIONS]
+        if headings != list(_SUMMARY_SECTIONS):
+            raise ValueError("Context summary did not return the four required sections")
+        return resp.content
 
     @staticmethod
     def _flatten(messages: list[dict]) -> str:
@@ -192,18 +193,19 @@ class ContextManager:
             role = m.get("role", "?")
             text = m.get("content", "") or ""
             if text:
-                parts.append(f"[{role}] {text[:400]}")
+                limit = 2000 if text.startswith("[Context compressed") else 400
+                parts.append(f"[{role}] {text[:limit]}")
         return "\n".join(parts)
 
     @staticmethod
     def _extract_key_info(messages: list[dict]) -> str:
         """Fallback: extract file paths, errors, and decisions without LLM."""
         import re
-        files_seen = set()
-        errors = []
+        files_seen = set()#保存找到的文件路径，用set是可能有很多文件路径，直接去重
+        errors = []#保存找到的错误行
 
         for m in messages:
-            text = m.get("content", "") or ""
+            text = m.get("content", "") or ""#找到none或者假的直接返回空字符串
             # extract file paths
             for match in re.finditer(r'[\w./\-]+\.\w{1,5}', text):
                 files_seen.add(match.group())
